@@ -267,7 +267,7 @@
         </div>
       </div>
       <p class="hint">數值越大代表越重視該項。改完下一輪生效。<br>
-        上場次數一律優先平衡(不可調);W5 決定在上場次數相同的人之間,多努力去湊沒同場過的人。</p>
+        系統會優先避免同一批人連續上場過多場並平衡上場次數，再依 W2、W5 權重調整等待順序與同場多樣性。</p>
     </details>
   </div>
 
@@ -339,6 +339,8 @@
     players: [],          // { id, name, active }
     round: 0,
     playCount: {},        // id -> 上場次數
+    playOffset: {},       // id -> 配對基準偏移(讓晚到/恢復者對齊大家場數,不影響統計顯示)
+    playStreak: {},       // id -> 連續上場輪數(單面網)
     restStreak: {},       // id -> 連續休息輪數
     restCount: {},        // id -> 累計休息次數
     partner: {},          // "a|b" -> 次數
@@ -354,7 +356,9 @@
       courts: [],         // 每面網:null(空閒)或 { seq, players:[ids], teamA:[ids], teamB:[ids] }
       log: [],            // 已完成場次 [{ seq, court, teamA, teamB }]
       gameSeq: 0,         // 已開始過的場次總數(用來算等待量)
-      lastSeq: {}         // id -> 上次上場時的 gameSeq
+      lastSeq: {},        // id -> 上次上場時的 gameSeq
+      restSeq: {},        // id -> 上次結束下場時的 gameSeq
+      playStreak: {}      // id -> 連續上場場次
     }
   };
   var nextId = 1;
@@ -383,10 +387,10 @@
     return res;
   }
 
-  // 把 2*teamSize 個人分成兩隊,枚舉所有分法,回傳成本最低的那種
+  // 把 2*teamSize 個人分成兩隊,枚舉所有分法,從成本最低的組合中隨機挑一種
   function bestSplit(group, teamSize, W) {
     var half = combinations(group, teamSize);
-    var best = null, bestCost = Infinity;
+    var bests = [], bestCost = Infinity;
     var seen = {};
     for (var i = 0; i < half.length; i++) {
       var teamA = half[i];
@@ -394,8 +398,8 @@
       teamA.forEach(function (x) { setA[x] = true; });
       var teamB = group.filter(function (x) { return !setA[x]; });
       // 避免 A/B 對調重複計算
-      var sig = teamA.slice().sort().join(",");
-      var sigB = teamB.slice().sort().join(",");
+      var sig = teamA.slice().sort(function (a, b) { return a - b; }).join(",");
+      var sigB = teamB.slice().sort(function (a, b) { return a - b; }).join(",");
       var canon = sig < sigB ? sig + "#" + sigB : sigB + "#" + sig;
       if (seen[canon]) continue;
       seen[canon] = true;
@@ -410,9 +414,14 @@
       teamA.forEach(function (a) {
         teamB.forEach(function (b) { cost += get(state.opponent, key(a, b)) * W.w4; });
       });
-      if (cost < bestCost) { bestCost = cost; best = { teamA: teamA, teamB: teamB }; }
+      if (cost < bestCost) {
+        bestCost = cost;
+        bests = [{ teamA: teamA, teamB: teamB }];
+      } else if (cost === bestCost) {
+        bests.push({ teamA: teamA, teamB: teamB });
+      }
     }
-    return best;
+    return bests[Math.floor(Math.random() * bests.length)];
   }
 
   // Fisher-Yates 洗牌(用來打散 tie-break)
@@ -438,32 +447,56 @@
   function activeIds() {
     return state.players.filter(function (p) { return p.active; }).map(function (p) { return p.id; });
   }
+  // 配對用的有效上場次數 = 真實場數 + 基準偏移(不影響統計表顯示)
+  function effPlayCount(id) {
+    return get(state.playCount, id) + get(state.playOffset, id);
+  }
+  // 取得其他啟用中玩家的最低有效場數作為基準(無人時回傳 0)
+  function baselinePlayCount(excludeId) {
+    var minEff = Infinity;
+    state.players.forEach(function (p) {
+      if (!p.active || p.id === excludeId) return;
+      var v = effPlayCount(p.id);
+      if (v < minEff) minEff = v;
+    });
+    return minEff === Infinity ? 0 : minEff;
+  }
 
   // ---------- 共用:挑出「一場」要上的人 ----------
   // 從 pool 中挑 count 人(被挑中者會就地從 pool 移除)。
   //
-  // 上場次數少的人「絕對優先」(硬性規則),確保每人場數維持平衡。
-  // 上場次數相同的人之間,才用分數決定:
-  //   score = 與本場已選之人的同場次數 * W5 - 等待量 * W2
-  // 加入「同場次數」這一項很關鍵:若只看場數與等待量,人數剛好是每輪
-  // 上場人數的整數倍時(如 8 人 1 場),兩批人的場數與等待量會永遠同步,
-  // 分數永無平手,導致兩批人鎖死交替、彼此永遠不會同場。
-  function pickGroup(pool, count, W, waitOf) {
+  // 依序兼顧以下原則(分數越低越優先):
+  //   1. 避免同一批人連續上場過久(streakPen):
+  //      連打 1 場微幅讓位給休息者(懲罰 26);連打 >= 2 場施加重罰(200*(s-1)+40),避免連打超過 2 場。
+  //   2. 平衡上場次數(playDiff * 20):上限封頂 3 場,避免晚到者或慢網補進度時連續霸佔球場。
+  //   3. 優先讓等最久的人上場(-wait * W2):上限封頂 5 場。
+  //   4. 避免與已選者重複同場(+relMet * W5):扣除候選池最小同場次數後再封頂,防止後期累計次數膨脹蓋過輪休。
+  function pickGroup(pool, count, W, waitOf, streakOf) {
     var group = [];
     for (var k = 0; k < count; k++) {
       var minPlay = Infinity;
       pool.forEach(function (x) {
-        var v = get(state.playCount, x);
+        var v = effPlayCount(x);
         if (v < minPlay) minPlay = v;
       });
-      var best = null, bestScore = Infinity;
+      var metMap = {};
+      var minMet = Infinity;
       pool.forEach(function (x) {
-        if (get(state.playCount, x) !== minPlay) return;
         var met = 0;
         group.forEach(function (y) {
           met += get(state.partner, key(x, y)) + get(state.opponent, key(x, y));
         });
-        var score = met * W.w5 - waitOf(x) * W.w2;
+        metMap[x] = met;
+        if (met < minMet) minMet = met;
+      });
+      var best = null, bestScore = Infinity;
+      pool.forEach(function (x) {
+        var s = streakOf ? streakOf(x) : 0;
+        var streakPen = s === 0 ? 0 : (s === 1 ? 26 : 200 * (s - 1) + 40);
+        var playDiff = Math.min(effPlayCount(x) - minPlay, 3);
+        var wait = Math.min(Math.max(0, waitOf(x)), 5);
+        var relMet = Math.min(metMap[x] - minMet, 4);
+        var score = streakPen + playDiff * 20 - wait * W.w2 + relMet * W.w5;
         if (score < bestScore) { bestScore = score; best = x; }
       });
       group.push(best);
@@ -487,6 +520,27 @@
   }
 
   // ---------- 單面網模式:產生一輪(不負責畫面) ----------
+  // 從既有賽程歷史重算每人的連續上場 / 連續休息輪數
+  function recomputeSingleStreaks() {
+    state.playStreak = {};
+    state.restStreak = {};
+    state.history.forEach(function (rd) {
+      var playing = {};
+      rd.courts.forEach(function (ct) {
+        ct.teamA.forEach(function (id) { playing[id] = true; });
+        ct.teamB.forEach(function (id) { playing[id] = true; });
+      });
+      Object.keys(playing).forEach(function (id) {
+        state.playStreak[id] = get(state.playStreak, id) + 1;
+        state.restStreak[id] = 0;
+      });
+      rd.resting.forEach(function (id) {
+        state.restStreak[id] = get(state.restStreak, id) + 1;
+        state.playStreak[id] = 0;
+      });
+    });
+  }
+
   // 回傳 true 表示成功,false 表示人數不足
   function generateOne() {
     var W = readWeights();
@@ -506,9 +560,11 @@
     var courtsResult = [];
     var playing = [];
     for (var c = 0; c < useCourts; c++) {
-      // 單面網模式的「等待量」= 連續休息輪數
+      // 單面網模式的「等待量」= 連續休息輪數,「連打」= 連續上場輪數
       var group = pickGroup(remaining, perCourt, W, function (x) {
         return get(state.restStreak, x);
+      }, function (x) {
+        return get(state.playStreak, x);
       });
       playing = playing.concat(group);
       courtsResult.push(bestSplit(group, teamSize, W));
@@ -518,11 +574,13 @@
     // 更新統計
     playing.forEach(function (id) {
       state.playCount[id] = get(state.playCount, id) + 1;
+      state.playStreak[id] = get(state.playStreak, id) + 1;
       state.restStreak[id] = 0;
     });
     resting.forEach(function (id) {
       state.restStreak[id] = get(state.restStreak, id) + 1;
       state.restCount[id] = get(state.restCount, id) + 1;
+      state.playStreak[id] = 0;
     });
     courtsResult.forEach(function (ct) { applyPairCounters(ct.teamA, ct.teamB); });
 
@@ -545,18 +603,28 @@
     var busy = busyIds();
     return activeIds().filter(function (id) { return !busy[id]; });
   }
-  // 等待量:自上次上場後,場上已開始過幾場
+  // 等待量:自上次「結束下場」後,場上已開始過幾場
+  function waitAt(id, refSeq) {
+    var r = state.multi.restSeq[id];
+    var base = typeof r === "number" ? r : 0;
+    return Math.max(0, refSeq - base);
+  }
   function waitOf(id) {
-    var last = state.multi.lastSeq[id];
-    return state.multi.gameSeq - (typeof last === "number" ? last : 0);
+    return waitAt(id, state.multi.gameSeq);
+  }
+  // 連續上場場次:還沒打過任何場,或下場後已有其他場開打(wait >= 1),皆視為 0
+  function streakAt(id, refSeq) {
+    if (get(state.playCount, id) === 0) return 0;
+    if (waitAt(id, refSeq) >= 1) return 0;
+    return get(state.multi.playStreak, id);
   }
 
   // 返回上一步:每次「開始 / 打完了 / 只結束 / 重抽」前先存快照,按錯可還原
   var undoStack = [];
   function pushUndo() {
     undoStack.push(JSON.stringify({
-      playCount: state.playCount, partner: state.partner, opponent: state.opponent,
-      multi: state.multi
+      playCount: state.playCount, playOffset: state.playOffset,
+      partner: state.partner, opponent: state.opponent, multi: state.multi
     }));
     if (undoStack.length > 30) undoStack.shift();
   }
@@ -564,8 +632,8 @@
     var snap = undoStack.pop();
     if (!snap) return;
     var o = JSON.parse(snap);
-    state.playCount = o.playCount; state.partner = o.partner;
-    state.opponent = o.opponent; state.multi = o.multi;
+    state.playCount = o.playCount; state.playOffset = o.playOffset || {};
+    state.partner = o.partner; state.opponent = o.opponent; state.multi = o.multi;
     syncMultiCourts();
     save(); renderMulti(); renderStats();
   }
@@ -581,8 +649,12 @@
   }
   function applyGame(ct) {
     ct.prevSeq = {};
+    ct.prevStreak = {};
+    var ref = Math.max(0, ct.seq - 1);
     ct.players.forEach(function (id) {
       if (typeof state.multi.lastSeq[id] === "number") ct.prevSeq[id] = state.multi.lastSeq[id];
+      ct.prevStreak[id] = get(state.multi.playStreak, id);
+      state.multi.playStreak[id] = streakAt(id, ref) + 1;
       state.playCount[id] = get(state.playCount, id) + 1;
       state.multi.lastSeq[id] = ct.seq;
     });
@@ -617,16 +689,29 @@
   }
 
   // 為某面網派一場新的。回傳 true 成功、false 表示空閒人數不足
-  function startGame(courtIndex) {
+  function startGame(courtIndex, refSeq, resetStreakBatch) {
     var W = readWeights();
     var teamSize = teamSizeVal();
     var perCourt = teamSize * 2;
     var pool = freeIds();
     if (pool.length < perCourt) return false;
 
+    var baseSeq = (typeof refSeq === "number") ? refSeq : state.multi.gameSeq;
     shuffle(pool);
-    var group = pickGroup(pool, perCourt, W, waitOf);
+    var group = pickGroup(pool, perCourt, W, function (x) {
+      return waitAt(x, baseSeq);
+    }, function (x) {
+      return resetStreakBatch ? 0 : streakAt(x, baseSeq);
+    });
     var split = bestSplit(group, teamSize, W);
+
+    // 在 gameSeq++ 前先算好每位入選者的新連打數與還原點
+    var newStreaks = {};
+    var prevStreak = {};
+    group.forEach(function (id) {
+      prevStreak[id] = get(state.multi.playStreak, id);
+      newStreaks[id] = resetStreakBatch ? 1 : (streakAt(id, baseSeq) + 1);
+    });
 
     state.multi.gameSeq++;
     // 統計在「開始比賽」時就記錄,這樣其他場地馬上就知道這些人已上場
@@ -635,6 +720,7 @@
       if (typeof state.multi.lastSeq[id] === "number") prevSeq[id] = state.multi.lastSeq[id];
       state.playCount[id] = get(state.playCount, id) + 1;
       state.multi.lastSeq[id] = state.multi.gameSeq;
+      state.multi.playStreak[id] = newStreaks[id];
     });
     applyPairCounters(split.teamA, split.teamB);
 
@@ -643,7 +729,8 @@
       players: group,
       teamA: split.teamA,
       teamB: split.teamB,
-      prevSeq: prevSeq
+      prevSeq: prevSeq,
+      prevStreak: prevStreak
     };
     return true;
   }
@@ -654,6 +741,8 @@
       state.playCount[id] = Math.max(0, get(state.playCount, id) - 1);
       if (ct.prevSeq && typeof ct.prevSeq[id] === "number") state.multi.lastSeq[id] = ct.prevSeq[id];
       else delete state.multi.lastSeq[id];
+      if (ct.prevStreak && typeof ct.prevStreak[id] === "number") state.multi.playStreak[id] = ct.prevStreak[id];
+      else state.multi.playStreak[id] = 0;
     });
     [ct.teamA, ct.teamB].forEach(function (t) {
       combinations(t, 2).forEach(function (pr) {
@@ -668,10 +757,13 @@
     if (state.multi.gameSeq === ct.seq) state.multi.gameSeq--;
   }
 
-  // 結束某面網目前的比賽(移入已完成紀錄)
+  // 結束某面網目前的比賽(移入已完成紀錄,並記錄下場序號以正確計算等待量)
   function endGame(courtIndex) {
     var ct = state.multi.courts[courtIndex];
     if (!ct) return;
+    ct.players.forEach(function (id) {
+      state.multi.restSeq[id] = state.multi.gameSeq;
+    });
     state.multi.log.push({ seq: ct.seq, court: courtIndex, teamA: ct.teamA, teamB: ct.teamB });
     state.multi.courts[courtIndex] = null;
   }
@@ -691,10 +783,16 @@
       if (othersBusy && freeIds().length === perCourt) {
         waiting = true;   // 沒得選,先等別的面網
       } else {
-        ok = startGame(courtIndex);
-        // 順便把其他空著的面網補上(此時空閒者已混合過)
-        for (var j = 0; ok && j < courtsVal() && j < state.multi.courts.length; j++) {
-          if (!state.multi.courts[j] && freeIds().length >= perCourt) startGame(j);
+        var baseSeq = state.multi.gameSeq;
+        var idleCourts = [courtIndex];
+        for (var j = 0; j < courtsVal() && j < state.multi.courts.length; j++) {
+          if (j !== courtIndex && !state.multi.courts[j]) idleCourts.push(j);
+        }
+        // 多面網同時派滿所有空閒玩家時,視為全員重新混洗,避免兩批人因連打不對稱鎖死原網
+        var fullDispatch = (idleCourts.length > 1) && (freeIds().length === idleCourts.length * perCourt);
+        ok = startGame(idleCourts[0], baseSeq, fullDispatch);
+        for (var k = 1; ok && k < idleCourts.length; k++) {
+          if (freeIds().length >= perCourt) startGame(idleCourts[k], baseSeq, fullDispatch);
         }
       }
     }
@@ -753,12 +851,11 @@
     });
     playing.forEach(function (id) { state.playCount[id] = get(state.playCount, id) - 1; });
     cur.resting.forEach(function (id) {
-      state.restStreak[id] = Math.max(0, get(state.restStreak, id) - 1);
       state.restCount[id] = Math.max(0, get(state.restCount, id) - 1);
     });
-    // restStreak 對上場者無法完美還原(先前歸零),此為近似;重排仍能得到合理結果
     state.round--;
     state.history.pop();
+    recomputeSingleStreaks();
     return true;
   }
 
@@ -781,6 +878,31 @@
     renderStats();
   }
 
+  // 切換玩家暫停 / 恢復狀態;恢復時對齊目前在場基準並重設已休息者的連打與等待起點
+  function togglePlayerActive(p) {
+    p.active = !p.active;
+    if (p.active) {
+      var base = baselinePlayCount(p.id);
+      if (effPlayCount(p.id) < base) {
+        state.playOffset[p.id] = base - get(state.playCount, p.id);
+      }
+      if (state.history.length > 0) {
+        var lastRd = state.history[state.history.length - 1];
+        var inLast = lastRd.courts.some(function (ct) {
+          return ct.teamA.indexOf(p.id) >= 0 || ct.teamB.indexOf(p.id) >= 0;
+        });
+        if (!inLast) state.playStreak[p.id] = 0;
+      }
+      if (!busyIds()[p.id] && waitOf(p.id) >= 1) {
+        state.multi.playStreak[p.id] = 0;
+        state.multi.restSeq[p.id] = state.multi.gameSeq;
+      }
+    }
+    save();
+    renderPlayers();
+    renderStats();
+  }
+
   // ---------- 渲染 ----------
   function renderPlayers() {
     var box = document.getElementById("players");
@@ -797,7 +919,7 @@
       var toggle = document.createElement("span");
       toggle.className = "toggle";
       toggle.textContent = p.active ? "暫停" : "恢復";
-      toggle.onclick = function () { p.active = !p.active; save(); renderPlayers(); };
+      toggle.onclick = function () { togglePlayerActive(p); };
       var x = document.createElement("span");
       x.className = "x";
       x.textContent = "×";
@@ -868,6 +990,7 @@
       state.playCount[b] = get(state.playCount, b) + 1;
       state.restCount[a] = get(state.restCount, a) + 1;
       state.restCount[b] = Math.max(0, get(state.restCount, b) - 1);
+      recomputeSingleStreaks();
     }
     cs.forEach(function (c) { pairsDelta(c, 1); });
   }
@@ -992,9 +1115,10 @@
       });
       wl.innerHTML = sorted.map(function (id) {
         var w = waitOf(id);
-        var never = typeof state.multi.lastSeq[id] !== "number";
+        var never = get(state.playCount, id) === 0;
+        var waitLabel = never ? "還沒上場" : (w === 0 ? "剛下場" : "等 " + w + " 場");
         return '<span class="wait-chip' + (w >= 3 ? ' long' : '') + '">' + nameOf(id) +
-          ' <b>' + (never ? "還沒上場" : "等 " + w + " 場") + '</b>' +
+          ' <b>' + waitLabel + '</b>' +
           ' <span style="color:var(--muted);font-size:.78rem">共 ' + get(state.playCount, id) + ' 場</span></span>';
       }).join("");
     }
@@ -1237,9 +1361,16 @@
   // 一次加入多個玩家(空白行自動略過);回傳實際加入數量
   function addPlayers(names) {
     var added = 0;
+    var base = baselinePlayCount();
     names.forEach(function (raw) {
       var name = (raw || "").trim();
-      if (name) { state.players.push({ id: nextId++, name: name, active: true }); added++; }
+      if (name) {
+        var id = nextId++;
+        state.players.push({ id: id, name: name, active: true });
+        if (base > 0) state.playOffset[id] = base;
+        if (state.multi.gameSeq > 0) state.multi.restSeq[id] = state.multi.gameSeq;
+        added++;
+      }
     });
     if (added) { save(); renderPlayers(); renderStats(); }
     return added;
@@ -1274,6 +1405,8 @@
   function clearAllProgress() {
     state.round = 0;
     state.playCount = {};
+    state.playOffset = {};
+    state.playStreak = {};
     state.restStreak = {};
     state.restCount = {};
     state.partner = {};
@@ -1283,6 +1416,8 @@
     state.multi.log = [];
     state.multi.gameSeq = 0;
     state.multi.lastSeq = {};
+    state.multi.restSeq = {};
+    state.multi.playStreak = {};
     syncMultiCourts();   // 必須把場地補回來,否則場地狀況會整個空掉、無法開始下一場
   }
 
@@ -1475,16 +1610,36 @@
   }
   // 舊資料相容:補上後來新增的欄位
   if (!state.history) state.history = [];
+  if (!state.playOffset) state.playOffset = {};
   if (typeof state.showRest !== "boolean") state.showRest = false;
   if (state.mode !== "multi" && state.mode !== "single") state.mode = "single";
   if (!state.courtsBy) state.courtsBy = { single: 1, multi: 2 };
   if (!(state.courtsBy.single > 0)) state.courtsBy.single = 1;
   if (!(state.courtsBy.multi > 0)) state.courtsBy.multi = 2;
-  if (!state.multi) state.multi = { courts: [], log: [], gameSeq: 0, lastSeq: {} };
+  if (!state.multi) state.multi = { courts: [], log: [], gameSeq: 0, lastSeq: {}, restSeq: {}, playStreak: {} };
   if (!state.multi.courts) state.multi.courts = [];
   if (!state.multi.log) state.multi.log = [];
   if (typeof state.multi.gameSeq !== "number") state.multi.gameSeq = 0;
   if (!state.multi.lastSeq) state.multi.lastSeq = {};
+  if (!state.playStreak) {
+    state.playStreak = {};
+    recomputeSingleStreaks();
+  }
+  if (!state.multi.restSeq) {
+    state.multi.restSeq = {};
+    var busyInit = busyIds();
+    Object.keys(state.multi.lastSeq).forEach(function (id) {
+      if (!busyInit[id]) {
+        state.multi.restSeq[id] = Math.min(state.multi.gameSeq, state.multi.lastSeq[id]);
+      }
+    });
+  }
+  if (!state.multi.playStreak) {
+    state.multi.playStreak = {};
+    Object.keys(busyIds()).forEach(function (id) {
+      state.multi.playStreak[id] = 1;
+    });
+  }
   document.getElementById("showRest").checked = state.showRest;
   renderPlayers();
   applyMode();   // 依模式顯示對應畫面(內含 renderSchedule / renderMulti / renderStats)

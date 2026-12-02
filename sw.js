@@ -1,5 +1,5 @@
 // 羽球配對 App — Service Worker(離線快取)
-const CACHE = "badminton-v1";
+const CACHE = "badminton-v2";
 const ASSETS = [
   "./",
   "./index.html",
@@ -26,9 +26,10 @@ self.addEventListener("activate", (e) => {
   self.clients.claim();
 });
 
-// 讀取策略:網路優先、失敗時走快取(確保更新後拿得到新版,離線也能開)
+// 讀取策略:僅處理同源 GET 請求(網路優先、失敗時走快取),跨網域請求如 Firebase/CDN 直接放行
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
+  if (new URL(e.request.url).origin !== self.location.origin) return;
   e.respondWith(
     fetch(e.request)
       .then((res) => {

@@ -206,6 +206,65 @@
   }
   .log-line:last-child { border-bottom: none; }
   .log-seq { color: var(--muted); font-size: .78rem; min-width: 52px; }
+  /* 多機即時同步與唯讀模式 */
+  .sync-card { padding: 12px 16px; }
+  .sync-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; margin-bottom: 10px;
+  }
+  .sync-head h2 { margin: 0; }
+  .sync-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: .76rem; padding: 3px 10px; border-radius: 999px;
+    background: var(--card2); border: 1px solid var(--line); color: var(--muted);
+  }
+  .sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .sync-badge.online { color: var(--accent); border-color: #2b5c3f; }
+  .sync-badge.online .sync-dot { background: var(--accent); }
+  .sync-badge.connecting { color: var(--rest); border-color: #6b4c14; }
+  .sync-badge.connecting .sync-dot { background: var(--rest); }
+  .sync-badge.offline { color: var(--danger); border-color: #6b2222; }
+  .sync-badge.offline .sync-dot { background: var(--danger); }
+  .sync-room-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 1.15rem; font-weight: 700; letter-spacing: .12em;
+    color: var(--accent2); background: var(--card2); border: 1px solid var(--line);
+    border-radius: 8px; padding: 4px 10px;
+  }
+  .sync-role {
+    font-size: .75rem; color: var(--muted); background: var(--card2);
+    border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
+  }
+  .readonly-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: #102a38; border: 1px solid #1f5069; color: var(--accent2);
+    border-radius: 12px; padding: 10px 14px; margin-bottom: 12px; font-size: .88rem;
+  }
+  body.readonly #playersCard .row,
+  body.readonly #clearPlayersBtn,
+  body.readonly .chip .toggle,
+  body.readonly .chip .x,
+  body.readonly #multiCourts .net-actions,
+  body.readonly #undoMultiBtn,
+  body.readonly #resetMultiBtn,
+  body.readonly #singleUI .toolbar .row:first-child,
+  body.readonly #singleUI .toolbar .row:last-child,
+  body.readonly #singleUI .toolbar .row > :not(.keep-ro),
+  body.readonly #copyAdminLinkBtn { display: none; }
+  body.readonly .modes,
+  body.readonly #settingsCard input,
+  body.readonly #settingsCard .check { pointer-events: none; opacity: .7; }
+  body.readonly .pill.pick { cursor: default; }
+  .toast {
+    position: fixed; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom));
+    transform: translateX(-50%) translateY(14px);
+    background: #101923; color: var(--txt); border: 1px solid var(--accent2);
+    border-radius: 999px; padding: 9px 18px; font-size: .88rem;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+    z-index: 999; max-width: 92vw; text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 </style>
 </head>
 <body>
@@ -220,8 +279,49 @@
   </div>
   <p class="hint" id="modeHint" style="margin-bottom:16px;"></p>
 
+  <!-- 唯讀觀看提示橫幅 -->
+  <div id="readonlyBanner" class="readonly-banner" style="display:none;">
+    <span>👀 <b>觀看模式（唯讀）</b>— 畫面會自動隨現場同步</span>
+    <button class="ghost" id="leaveReadonlyBtn" style="padding:5px 10px;font-size:.8rem;">離開觀看</button>
+  </div>
+
+  <!-- 多機即時同步 -->
+  <div class="card sync-card" id="syncCard">
+    <div class="sync-head">
+      <h2>🔄 多機即時同步</h2>
+      <span class="sync-badge" id="syncBadge"><span class="sync-dot"></span><span id="syncBadgeText">單機模式</span></span>
+    </div>
+    <div id="syncDisconnected">
+      <div class="row">
+        <button class="blue" id="createRoomBtn">➕ 建立房間</button>
+        <input type="text" id="roomInput" placeholder="輸入房號或貼上連結" autocomplete="off" style="min-width:150px;">
+        <button class="primary" id="joinRoomBtn">加入</button>
+      </div>
+      <details id="fbConfigBox" style="margin-top:10px;">
+        <summary>⚙️ Firebase 同步設定（首次使用需填入資料庫網址）</summary>
+        <p class="hint" style="margin:8px 0;">貼上你的 Firebase Realtime Database 網址（僅存於本機，或直接寫進 index.html 的 <code>FIREBASE_CONFIG</code>）：</p>
+        <div class="row">
+          <input type="text" id="fbUrlInput" placeholder="https://你的專案-default-rtdb.firebaseio.com" autocomplete="off">
+          <button class="ghost" id="saveFbUrlBtn">儲存網址</button>
+        </div>
+      </details>
+    </div>
+    <div id="syncConnected" style="display:none;">
+      <div class="row" style="margin-bottom:10px;">
+        <span style="color:var(--muted);font-size:.85rem;">房號</span>
+        <span class="sync-room-code" id="roomCodeText">------</span>
+        <span class="sync-role" id="syncRoleTag">管理員</span>
+      </div>
+      <div class="row">
+        <button class="ghost" id="copyAdminLinkBtn">📋 複製管理連結</button>
+        <button class="ghost" id="copyViewLinkBtn">👀 複製觀看連結</button>
+        <button class="ghost danger" id="leaveRoomBtn">🚪 離開房間</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 玩家管理 -->
-  <div class="card">
+  <div class="card" id="playersCard">
     <h2>玩家名單</h2>
     <div class="row">
       <input type="text" id="nameInput" placeholder="輸入名字按 Enter;或貼上多行名字一次加入" autocomplete="off">
@@ -232,7 +332,7 @@
   </div>
 
   <!-- 設定 -->
-  <div class="card">
+  <div class="card" id="settingsCard">
     <h2>設定</h2>
     <div class="settings">
       <div class="field">
@@ -289,7 +389,7 @@
     <div class="card">
       <h2>已完成(<span class="round-no" id="doneCount">0</span> 場)</h2>
       <div class="toolbar" style="margin-bottom:12px;">
-        <button class="ghost" id="copyMultiBtn">📋 複製紀錄文字</button>
+        <button class="ghost keep-ro" id="copyMultiBtn">📋 複製紀錄文字</button>
         <button class="ghost danger" id="resetMultiBtn">清除場次紀錄</button>
       </div>
       <div id="multiLog"><p class="empty">還沒有完成的場次。</p></div>
@@ -309,7 +409,7 @@
       <input type="number" id="numRounds" min="1" max="50" value="6" style="width:60px;">
       <span style="color:var(--muted);font-size:.9rem;">輪</span>
       <button class="ghost" id="recBtn" title="填入建議的公平輪數">🎯 建議</button>
-      <button class="ghost" id="copyBtn">📋 複製整場文字</button>
+      <button class="ghost keep-ro" id="copyBtn">📋 複製整場文字</button>
     </div>
     <div class="row">
       <button class="ghost" id="resetAllBtn">全部重置</button>
@@ -330,9 +430,34 @@
   </div>
 </div>
 
+<div id="toast" class="toast"></div>
+
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 <script>
 (function () {
   "use strict";
+
+  // ---------- Firebase 即時同步設定 ----------
+  // 若要預設啟用多機同步,請填入你的 Firebase Realtime Database 網址
+  // 例: databaseURL: "https://你的專案-default-rtdb.asia-southeast1.firebasedatabase.app"
+  var FIREBASE_CONFIG = {
+    databaseURL: "https://badminton-72f1f-default-rtdb.asia-southeast1.firebasedatabase.app"
+  };
+  var clientId = "c_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now().toString(36);
+  var sync = {
+    roomId: null,
+    readOnly: false,
+    rev: 0,
+    connected: false,
+    ref: null,
+    connRef: null,
+    onVal: null,
+    onConn: null,
+    applyingRemote: false,
+    pushing: false,
+    pendingPush: false
+  };
 
   // ---------- 狀態 ----------
   var state = {
@@ -629,6 +754,7 @@
     if (undoStack.length > 30) undoStack.shift();
   }
   function undoMulti() {
+    if (sync.readOnly) return;
     var snap = undoStack.pop();
     if (!snap) return;
     var o = JSON.parse(snap);
@@ -773,6 +899,7 @@
   // 沒有任何選擇餘地,會永遠同一批人重打。所以這種情況先「讓這面網空著」,
   // 等別的面網也打完,再從兩批人混合挑選(同時把其他空著的面網補上)。
   function finishAndNext(courtIndex) {
+    if (sync.readOnly) return;
     pushUndo();
     var perCourt = teamSizeVal() * 2;
     var extra = courtIndex >= courtsVal();   // 這面網已被縮減掉,打完就移除、不再派場
@@ -818,6 +945,7 @@
 
   // 產生 n 輪並更新畫面
   function generateRounds(n) {
+    if (sync.readOnly) return;
     var perCourt = Math.max(1, +document.getElementById("teamSize").value) * 2;
     var active = state.players.filter(function (p) { return p.active; }).length;
     if (active < perCourt) {
@@ -861,6 +989,7 @@
 
   // 重排最後一輪:還原後重新產生一輪
   function resetRound() {
+    if (sync.readOnly) return;
     if (state.history.length === 0) return;
     undoLast();
     generateOne();
@@ -871,6 +1000,7 @@
 
   // 返回上一輪:移除最後一輪(按錯「產生下一輪」時補救),不重新產生
   function undoRound() {
+    if (sync.readOnly) return;
     if (state.history.length === 0) return;
     undoLast();
     save();
@@ -880,6 +1010,7 @@
 
   // 切換玩家暫停 / 恢復狀態;恢復時對齊目前在場基準並重設已休息者的連打與等待起點
   function togglePlayerActive(p) {
+    if (sync.readOnly) return;
     p.active = !p.active;
     if (p.active) {
       var base = baselinePlayCount(p.id);
@@ -1351,6 +1482,7 @@
 
   // ---------- 動作 ----------
   function addPlayer() {
+    if (sync.readOnly) return;
     var input = document.getElementById("nameInput");
     if (addPlayers([input.value])) {
       input.value = "";
@@ -1360,6 +1492,7 @@
 
   // 一次加入多個玩家(空白行自動略過);回傳實際加入數量
   function addPlayers(names) {
+    if (sync.readOnly) return 0;
     var added = 0;
     var base = baselinePlayCount();
     names.forEach(function (raw) {
@@ -1377,6 +1510,7 @@
   }
 
   function removePlayer(id) {
+    if (sync.readOnly) return;
     // 正在場上比賽的人不能直接刪除,否則該場會少人、紀錄也會出現「?」
     if (busyIds()[id]) {
       alert(nameOf(id) + " 正在場上比賽中,請先按該面網的「只結束」或「打完了」再刪除。");
@@ -1390,6 +1524,7 @@
 
   // 清空所有玩家(連同賽程、場次紀錄與統計一起清除)
   function clearAllPlayers() {
+    if (sync.readOnly) return;
     if (state.players.length === 0) return;
     if (!confirm("確定要清空全部 " + state.players.length + " 位玩家嗎?\n賽程、場次紀錄與統計也會一起清除,此動作無法復原。")) return;
     state.players = [];
@@ -1422,6 +1557,7 @@
   }
 
   function resetAll() {
+    if (sync.readOnly) return;
     if (!confirm("確定要清除所有輪次、場次紀錄與統計?(玩家名單保留)")) return;
     clearAllProgress();
     undoStack = [];
@@ -1433,6 +1569,7 @@
 
   // 多面網:只清除場次紀錄與統計(玩家保留)
   function resetMulti() {
+    if (sync.readOnly) return;
     if (!confirm("確定要清除多面網的場次紀錄與統計?\n進行中的比賽也會一併結束。(玩家名單保留)")) return;
     clearAllProgress();
     undoStack = [];
@@ -1441,11 +1578,17 @@
     renderStats();
   }
 
-  // ---------- 儲存 (localStorage) ----------
-  function save() {
+  // ---------- 儲存 (localStorage) 與狀態正規化 ----------
+  function saveLocal() {
     try {
       localStorage.setItem("badminton_v1", JSON.stringify({ state: state, nextId: nextId }));
     } catch (e) {}
+  }
+  function save() {
+    saveLocal();
+    if (sync.roomId && !sync.readOnly && !sync.applyingRemote) {
+      pushToRoom();
+    }
   }
   // 回傳 true 表示有讀到既有存檔(用來區分「全新使用者」與「清空過的使用者」)
   function load() {
@@ -1457,6 +1600,353 @@
       nextId = data.nextId;
       return true;
     } catch (e) { return false; }
+  }
+  // 補齊舊版存檔或遠端同步資料缺少的欄位
+  function normalizeState() {
+    if (!state.players) state.players = [];
+    if (!state.playCount) state.playCount = {};
+    if (!state.playOffset) state.playOffset = {};
+    if (!state.restStreak) state.restStreak = {};
+    if (!state.restCount) state.restCount = {};
+    if (!state.partner) state.partner = {};
+    if (!state.opponent) state.opponent = {};
+    if (!state.history) state.history = [];
+    if (typeof state.showRest !== "boolean") state.showRest = false;
+    if (state.mode !== "multi" && state.mode !== "single") state.mode = "single";
+    if (!state.courtsBy) state.courtsBy = { single: 1, multi: 2 };
+    if (!(state.courtsBy.single > 0)) state.courtsBy.single = 1;
+    if (!(state.courtsBy.multi > 0)) state.courtsBy.multi = 2;
+    if (!state.multi) state.multi = { courts: [], log: [], gameSeq: 0, lastSeq: {}, restSeq: {}, playStreak: {} };
+    if (!state.multi.courts) state.multi.courts = [];
+    if (!state.multi.log) state.multi.log = [];
+    if (typeof state.multi.gameSeq !== "number") state.multi.gameSeq = 0;
+    if (!state.multi.lastSeq) state.multi.lastSeq = {};
+    if (!state.playStreak) {
+      state.playStreak = {};
+      recomputeSingleStreaks();
+    }
+    if (!state.multi.restSeq) {
+      state.multi.restSeq = {};
+      var busyInit = busyIds();
+      Object.keys(state.multi.lastSeq).forEach(function (id) {
+        if (!busyInit[id]) {
+          state.multi.restSeq[id] = Math.min(state.multi.gameSeq, state.multi.lastSeq[id]);
+        }
+      });
+    }
+    if (!state.multi.playStreak) {
+      state.multi.playStreak = {};
+      Object.keys(busyIds()).forEach(function (id) {
+        state.multi.playStreak[id] = 1;
+      });
+    }
+  }
+
+  // ---------- Firebase 多機即時同步 ----------
+  var toastTimer = null;
+  function showToast(msg) {
+    var el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2600);
+  }
+  function getFirebaseUrl() {
+    var u = (FIREBASE_CONFIG && FIREBASE_CONFIG.databaseURL) ? FIREBASE_CONFIG.databaseURL.trim() : "";
+    if (!u) {
+      try { u = (localStorage.getItem("badminton_fb_url") || "").trim(); } catch (e) {}
+    }
+    return u.replace(/\/+$/, "");
+  }
+  function ensureFirebaseDb() {
+    if (typeof firebase === "undefined" || !firebase.database) return null;
+    var url = getFirebaseUrl();
+    if (!/^https:\/\/.+/.test(url)) return null;
+    try {
+      var app = null;
+      if (firebase.apps && firebase.apps.length) {
+        firebase.apps.forEach(function (a) {
+          if (a.options && a.options.databaseURL === url) app = a;
+        });
+        if (!app) app = firebase.initializeApp({ databaseURL: url }, "db_" + Math.random().toString(36).slice(2, 8));
+      } else {
+        app = firebase.initializeApp({ databaseURL: url });
+      }
+      return firebase.database(app);
+    } catch (e) { return null; }
+  }
+  function genRoomCode() {
+    var chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    var out = "";
+    for (var i = 0; i < 6; i++) out += chars.charAt(Math.floor(Math.random() * chars.length));
+    return out;
+  }
+  function parseRoomInput(raw) {
+    var s = (raw || "").trim();
+    if (!s) return null;
+    var readOnly = false;
+    var hashIdx = s.indexOf("#");
+    if (hashIdx >= 0) s = s.slice(hashIdx + 1);
+    var mRoom = s.match(/(?:^|&)room=([a-zA-Z0-9]{4,12})(?:&|$)/i);
+    if (mRoom) {
+      readOnly = /(?:^|&)view=1(?:&|$)/i.test(s);
+      return { roomId: mRoom[1].toUpperCase(), readOnly: readOnly };
+    }
+    var clean = s.toUpperCase();
+    if (/^[A-Z0-9]{4,12}$/.test(clean)) return { roomId: clean, readOnly: false };
+    return null;
+  }
+  function readSettings() {
+    return {
+      courts: courtsVal(),
+      teamSize: teamSizeVal(),
+      w5: +document.getElementById("w5").value,
+      w2: +document.getElementById("w2").value,
+      w3: +document.getElementById("w3").value,
+      w4: +document.getElementById("w4").value
+    };
+  }
+  function applySettings(s) {
+    if (!s) return;
+    if (s.courts > 0) document.getElementById("courts").value = s.courts;
+    if (s.teamSize > 0) document.getElementById("teamSize").value = s.teamSize;
+    if (typeof s.w5 === "number" && !isNaN(s.w5)) document.getElementById("w5").value = s.w5;
+    if (typeof s.w2 === "number" && !isNaN(s.w2)) document.getElementById("w2").value = s.w2;
+    if (typeof s.w3 === "number" && !isNaN(s.w3)) document.getElementById("w3").value = s.w3;
+    if (typeof s.w4 === "number" && !isNaN(s.w4)) document.getElementById("w4").value = s.w4;
+  }
+  function buildPayload() {
+    return JSON.stringify({ state: state, nextId: nextId, settings: readSettings() });
+  }
+  function buildRoomLink(readOnly) {
+    var base = location.href.split("#")[0];
+    return base + "#room=" + sync.roomId + (readOnly ? "&view=1" : "");
+  }
+  function renderSyncUI() {
+    var badge = document.getElementById("syncBadge");
+    var badgeTxt = document.getElementById("syncBadgeText");
+    var disc = document.getElementById("syncDisconnected");
+    var conn = document.getElementById("syncConnected");
+    var roBanner = document.getElementById("readonlyBanner");
+    var cfgBox = document.getElementById("fbConfigBox");
+    if (!badge) return;
+
+    var hasPresetUrl = !!(FIREBASE_CONFIG && FIREBASE_CONFIG.databaseURL && FIREBASE_CONFIG.databaseURL.trim());
+    if (cfgBox) cfgBox.style.display = hasPresetUrl ? "none" : "";
+    var fbInput = document.getElementById("fbUrlInput");
+    if (fbInput && !fbInput.value && !hasPresetUrl) {
+      try { fbInput.value = localStorage.getItem("badminton_fb_url") || ""; } catch (e) {}
+    }
+
+    if (sync.roomId) {
+      disc.style.display = "none";
+      conn.style.display = "";
+      document.getElementById("roomCodeText").textContent = sync.roomId;
+      document.getElementById("syncRoleTag").textContent = sync.readOnly ? "觀看模式(唯讀)" : "管理員";
+      badge.className = "sync-badge " + (sync.connected ? "online" : "connecting");
+      badgeTxt.textContent = sync.connected ? "即時同步中" : "連線中…";
+      roBanner.style.display = sync.readOnly ? "" : "none";
+      document.body.classList.toggle("readonly", !!sync.readOnly);
+    } else {
+      disc.style.display = "";
+      conn.style.display = "none";
+      badge.className = "sync-badge";
+      badgeTxt.textContent = "單機模式";
+      roBanner.style.display = "none";
+      document.body.classList.remove("readonly");
+    }
+  }
+  function applyRemoteSnapshot(data, force) {
+    if (!data || typeof data.payload !== "string") return;
+    if (!force && data.updatedBy === clientId) {
+      if (typeof data.rev === "number" && data.rev > sync.rev) sync.rev = data.rev;
+      return;
+    }
+    var parsed;
+    try { parsed = JSON.parse(data.payload); } catch (e) { return; }
+    if (!parsed || !parsed.state) return;
+
+    sync.applyingRemote = true;
+    try {
+      sync.rev = typeof data.rev === "number" ? data.rev : 0;
+      state = parsed.state;
+      if (typeof parsed.nextId === "number") nextId = parsed.nextId;
+      normalizeState();
+      if (parsed.settings) applySettings(parsed.settings);
+      pickSel = null;
+      pickSelS = null;
+      undoStack = [];
+      document.getElementById("showRest").checked = state.showRest;
+      saveLocal();
+      renderPlayers();
+      applyMode();
+    } finally {
+      sync.applyingRemote = false;
+    }
+  }
+  function pushToRoom() {
+    if (!sync.ref || sync.readOnly) return;
+    if (sync.pushing) {
+      sync.pendingPush = true;
+      return;
+    }
+    sync.pushing = true;
+    sync.pendingPush = false;
+    var expectedRev = sync.rev;
+    var payloadStr = buildPayload();
+    sync.ref.transaction(function (cur) {
+      if (cur && typeof cur.rev === "number" && cur.rev > expectedRev) {
+        return; // 另一台手機剛先送出更新,中止本次寫入避免覆蓋
+      }
+      return {
+        rev: expectedRev + 1,
+        updatedAt: Date.now(),
+        updatedBy: clientId,
+        payload: payloadStr
+      };
+    }, function (err, committed, snap) {
+      sync.pushing = false;
+      if (err) {
+        sync.pendingPush = false;
+        showToast("⚠️ 同步失敗,請檢查網路或資料庫規則");
+        return;
+      }
+      if (!committed) {
+        sync.pendingPush = false;
+        if (snap && snap.val()) {
+          applyRemoteSnapshot(snap.val(), true);
+          showToast("⚡ 另一台手機剛有更新,已同步最新畫面");
+        }
+        return;
+      }
+      var v = snap && snap.val();
+      if (v && typeof v.rev === "number") sync.rev = v.rev;
+      if (sync.pendingPush) pushToRoom();
+    });
+  }
+  function detachRoomListeners() {
+    if (sync.ref && sync.onVal) sync.ref.off("value", sync.onVal);
+    if (sync.connRef && sync.onConn) sync.connRef.off("value", sync.onConn);
+    sync.ref = null;
+    sync.connRef = null;
+    sync.onVal = null;
+    sync.onConn = null;
+  }
+  function attachRoomListeners(db, roomId, readOnly) {
+    detachRoomListeners();
+    sync.roomId = roomId;
+    sync.readOnly = !!readOnly;
+    sync.connected = true;
+    sync.ref = db.ref("rooms/" + roomId);
+    sync.connRef = db.ref(".info/connected");
+    sync.onConn = function (snap) {
+      sync.connected = !!snap.val();
+      renderSyncUI();
+    };
+    sync.onVal = function (snap) {
+      var v = snap.val();
+      if (v) applyRemoteSnapshot(v, false);
+    };
+    sync.connRef.on("value", sync.onConn);
+    sync.ref.on("value", sync.onVal);
+
+    try {
+      localStorage.setItem("badminton_sync_v1", JSON.stringify({ roomId: roomId, readOnly: !!readOnly }));
+    } catch (e) {}
+    try {
+      var targetHash = "#room=" + roomId + (readOnly ? "&view=1" : "");
+      if (location.hash !== targetHash && history && history.replaceState) {
+        history.replaceState(null, "", location.pathname + location.search + targetHash);
+      }
+    } catch (e) {}
+    renderSyncUI();
+  }
+  function promptMissingFirebase() {
+    var box = document.getElementById("fbConfigBox");
+    if (box) box.open = true;
+    showToast("請先在同步設定填入 Firebase 資料庫網址");
+    alert("尚未設定 Firebase 資料庫網址。\n請展開「⚙️ Firebase 同步設定」貼上 databaseURL,或參考 README 設定教學。");
+  }
+  function createRoom() {
+    var db = ensureFirebaseDb();
+    if (!db) { promptMissingFirebase(); return; }
+    var tryCreate = function (tries) {
+      var roomId = genRoomCode();
+      var ref = db.ref("rooms/" + roomId);
+      ref.once("value", function (snap) {
+        if (snap.exists() && tries > 0) { tryCreate(tries - 1); return; }
+        var initData = {
+          rev: 1,
+          updatedAt: Date.now(),
+          updatedBy: clientId,
+          payload: buildPayload()
+        };
+        ref.set(initData, function (err) {
+          if (err) {
+            alert("建立房間失敗:" + (err.message || "請確認 Firebase 資料庫權限規則。"));
+            return;
+          }
+          sync.rev = 1;
+          attachRoomListeners(db, roomId, false);
+          showToast("✓ 已建立同步房間 " + roomId);
+        });
+      }, function (err) {
+        alert("連線 Firebase 失敗:" + (err && err.message ? err.message : "請確認網址與網路。"));
+      });
+    };
+    tryCreate(4);
+  }
+  function joinRoom(roomId, readOnly, silent) {
+    var db = ensureFirebaseDb();
+    if (!db) {
+      if (!silent) promptMissingFirebase();
+      else {
+        var box = document.getElementById("fbConfigBox");
+        if (box) box.open = true;
+        showToast("收到同步房間 " + roomId + ",請先設定 Firebase 網址");
+      }
+      return;
+    }
+    var ref = db.ref("rooms/" + roomId);
+    ref.once("value", function (snap) {
+      if (!snap.exists()) {
+        if (silent) {
+          try { localStorage.removeItem("badminton_sync_v1"); } catch (e) {}
+        } else {
+          alert("找不到房間「" + roomId + "」,請確認房號是否正確。");
+        }
+        return;
+      }
+      if (!sync.roomId) {
+        try {
+          var curLocal = localStorage.getItem("badminton_v1");
+          if (curLocal) localStorage.setItem("badminton_v1_solo_backup", curLocal);
+        } catch (e) {}
+      }
+      applyRemoteSnapshot(snap.val(), true);
+      attachRoomListeners(db, roomId, !!readOnly);
+      showToast(readOnly ? "👀 已進入觀看模式(房號 " + roomId + ")" : "✓ 已加入同步房間 " + roomId);
+    }, function (err) {
+      if (!silent) alert("加入房間失敗:" + (err && err.message ? err.message : "請檢查網路或權限規則。"));
+    });
+  }
+  function leaveRoom() {
+    detachRoomListeners();
+    sync.roomId = null;
+    sync.readOnly = false;
+    sync.rev = 0;
+    sync.connected = false;
+    sync.pushing = false;
+    sync.pendingPush = false;
+    try { localStorage.removeItem("badminton_sync_v1"); } catch (e) {}
+    try {
+      if (location.hash && history && history.replaceState) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+    } catch (e) {}
+    renderSyncUI();
+    showToast("已離開房間,目前為單機模式");
   }
 
   // ---------- 綁定 ----------
@@ -1496,6 +1986,7 @@
   };
   document.getElementById("copyBtn").onclick = copyAll;
   document.getElementById("schedule").addEventListener("click", function (e) {
+    if (sync.readOnly) return;
     var el = e.target.closest("[data-act]");
     if (!el) return;
     var act = el.getAttribute("data-act"), r = +el.getAttribute("data-round"), pid = +el.getAttribute("data-pid");
@@ -1513,6 +2004,7 @@
   document.getElementById("resetRoundBtn").onclick = resetRound;
   document.getElementById("resetAllBtn").onclick = resetAll;
   document.getElementById("showRest").addEventListener("change", function () {
+    if (sync.readOnly) { this.checked = state.showRest; return; }
     state.showRest = this.checked;
     save();
     renderSchedule();
@@ -1520,6 +2012,7 @@
 
   // 模式切換
   function setMode(m) {
+    if (sync.readOnly) return;
     state.mode = m;
     recMultiplier = 0;
     document.getElementById("recBtn").textContent = "🎯 建議";
@@ -1531,6 +2024,7 @@
 
   // 設定變動:兩個模式的提示與畫面都要更新
   function onSettingChange() {
+    if (sync.readOnly) return;
     state.courtsBy[state.mode] = courtsVal();   // 記住這個模式的場地數
     renderCourtHint();
     if (state.mode === "multi") { syncMultiCourts(); renderMulti(); }
@@ -1538,9 +2032,15 @@
   }
   document.getElementById("courts").addEventListener("input", onSettingChange);
   document.getElementById("teamSize").addEventListener("input", onSettingChange);
+  ["w5", "w2", "w3", "w4"].forEach(function (wid) {
+    document.getElementById(wid).addEventListener("change", function () {
+      if (!sync.readOnly) save();
+    });
+  });
 
   // 多面網:場地卡上的按鈕(事件委派,因為卡片是動態產生的)
   document.getElementById("multiCourts").addEventListener("click", function (e) {
+    if (sync.readOnly) return;
     var btn = e.target.closest("[data-act]");
     if (!btn || btn.disabled) return;
     var i = +btn.getAttribute("data-court");
@@ -1588,6 +2088,43 @@
   document.getElementById("resetMultiBtn").onclick = resetMulti;
   document.getElementById("undoMultiBtn").onclick = undoMulti;
 
+  // 多機即時同步按鈕綁定
+  document.getElementById("createRoomBtn").onclick = createRoom;
+  document.getElementById("joinRoomBtn").onclick = function () {
+    var input = document.getElementById("roomInput");
+    var parsed = parseRoomInput(input.value);
+    if (!parsed) {
+      alert("請輸入有效的 4～12 碼房號,或貼上完整的同步分享連結。");
+      return;
+    }
+    input.value = "";
+    joinRoom(parsed.roomId, parsed.readOnly, false);
+  };
+  document.getElementById("roomInput").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") document.getElementById("joinRoomBtn").click();
+  });
+  document.getElementById("saveFbUrlBtn").onclick = function () {
+    var val = (document.getElementById("fbUrlInput").value || "").trim().replace(/\/+$/, "");
+    if (!/^https:\/\/.+/.test(val)) {
+      alert("請輸入有效的 https:// 開頭 Firebase Realtime Database 網址。");
+      return;
+    }
+    try { localStorage.setItem("badminton_fb_url", val); } catch (e) {}
+    showToast("✓ 已儲存 Firebase 資料庫網址");
+    var hashRoom = parseRoomInput(location.hash);
+    if (hashRoom && !sync.roomId) joinRoom(hashRoom.roomId, hashRoom.readOnly, false);
+  };
+  document.getElementById("copyAdminLinkBtn").onclick = function () {
+    if (!sync.roomId) return;
+    copyText(buildRoomLink(false), this, "📋 複製管理連結", "");
+  };
+  document.getElementById("copyViewLinkBtn").onclick = function () {
+    if (!sync.roomId) return;
+    copyText(buildRoomLink(true), this, "👀 複製觀看連結", "");
+  };
+  document.getElementById("leaveRoomBtn").onclick = leaveRoom;
+  document.getElementById("leaveReadonlyBtn").onclick = leaveRoom;
+
   // ---------- 按鈕回饋:發光 + 手機振動 ----------
   document.addEventListener("pointerdown", function (e) {
     var el = e.target.closest("button, .pill.pick, .swap-chip, .toggle, .mode-btn");
@@ -1606,43 +2143,29 @@
     ["小明", "小華", "小美", "阿強"].forEach(function (n) {
       state.players.push({ id: nextId++, name: n, active: true });
     });
-    save();
+    saveLocal();
   }
-  // 舊資料相容:補上後來新增的欄位
-  if (!state.history) state.history = [];
-  if (!state.playOffset) state.playOffset = {};
-  if (typeof state.showRest !== "boolean") state.showRest = false;
-  if (state.mode !== "multi" && state.mode !== "single") state.mode = "single";
-  if (!state.courtsBy) state.courtsBy = { single: 1, multi: 2 };
-  if (!(state.courtsBy.single > 0)) state.courtsBy.single = 1;
-  if (!(state.courtsBy.multi > 0)) state.courtsBy.multi = 2;
-  if (!state.multi) state.multi = { courts: [], log: [], gameSeq: 0, lastSeq: {}, restSeq: {}, playStreak: {} };
-  if (!state.multi.courts) state.multi.courts = [];
-  if (!state.multi.log) state.multi.log = [];
-  if (typeof state.multi.gameSeq !== "number") state.multi.gameSeq = 0;
-  if (!state.multi.lastSeq) state.multi.lastSeq = {};
-  if (!state.playStreak) {
-    state.playStreak = {};
-    recomputeSingleStreaks();
-  }
-  if (!state.multi.restSeq) {
-    state.multi.restSeq = {};
-    var busyInit = busyIds();
-    Object.keys(state.multi.lastSeq).forEach(function (id) {
-      if (!busyInit[id]) {
-        state.multi.restSeq[id] = Math.min(state.multi.gameSeq, state.multi.lastSeq[id]);
-      }
-    });
-  }
-  if (!state.multi.playStreak) {
-    state.multi.playStreak = {};
-    Object.keys(busyIds()).forEach(function (id) {
-      state.multi.playStreak[id] = 1;
-    });
-  }
+  normalizeState();
   document.getElementById("showRest").checked = state.showRest;
   renderPlayers();
   applyMode();   // 依模式顯示對應畫面(內含 renderSchedule / renderMulti / renderStats)
+  renderSyncUI();
+
+  // 自動加入網址房號或上次連線中的房間
+  function checkAutoJoin(fromHashChange) {
+    var target = parseRoomInput(location.hash);
+    if (!target && !fromHashChange) {
+      try {
+        var savedSync = JSON.parse(localStorage.getItem("badminton_sync_v1") || "null");
+        if (savedSync && savedSync.roomId) target = { roomId: savedSync.roomId, readOnly: !!savedSync.readOnly };
+      } catch (e) {}
+    }
+    if (target && (target.roomId !== sync.roomId || target.readOnly !== sync.readOnly)) {
+      joinRoom(target.roomId, target.readOnly, !fromHashChange);
+    }
+  }
+  checkAutoJoin(false);
+  window.addEventListener("hashchange", function () { checkAutoJoin(true); });
 })();
 
 // 註冊 Service Worker(需在 http(s) 環境下才生效;file:// 會略過)
